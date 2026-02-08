@@ -18,7 +18,7 @@ macro_rules! opcode_table {
           cycles: $cy:expr,
           handler: $h:expr
         } ),* $(,)? ) => {{
-        let mut tbl = [None; 256];
+        let mut tbl = [None; 256];  
         $(
             tbl[$code] = Some(Instruction {
                 mnemonic: $mn,

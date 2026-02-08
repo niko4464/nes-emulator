@@ -1,6 +1,7 @@
 use crate::addressing::AddressingMode;
 use crate::instruction::INSTRUCTION_SET;
 use crate::bus::Bus;
+use crate::rom::Rom;
 
 pub struct CPU {
     pub register_a: u8,
@@ -43,7 +44,7 @@ const STACK_RESET: u8 = 0xfd;
 pub const PROGRAM_START: u16 = 0x0000;
 
 impl CPU {
-    pub fn new() -> Self {
+    pub fn new(rom: Rom) -> Self {
         CPU {
             register_a: 0,
             register_x: 0,
@@ -51,7 +52,7 @@ impl CPU {
             status: 0,
             program_counter: 0,
             stack_pointer: STACK_RESET,
-            bus: Bus::new(),
+            bus: Bus::new(rom),
         }
     }
 
@@ -665,11 +666,35 @@ impl CPU {
 #[cfg(test)]
 mod test {
    use super::*;
- 
+
+   fn test_rom_with_program(program: Vec<u8>) -> Rom {
+       let mut prg_rom = vec![0; 0x8000]; // 32KB
+       // Place program at beginning
+       for (i, &byte) in program.iter().enumerate() {
+           prg_rom[i] = byte;
+       }
+       // Set reset vector to point to 0x8000 (start of ROM in CPU address space)
+       prg_rom[0x7FFC] = 0x00; // Low byte of 0x8000
+       prg_rom[0x7FFD] = 0x80; // High byte of 0x8000
+
+       Rom {
+           prg_rom,
+           chr_rom: vec![0; 0x2000],
+           mapper: 0,
+           screen_mirroring: crate::rom::Mirroring::Horizontal,
+       }
+   }
+
+   fn test_rom() -> Rom {
+       test_rom_with_program(vec![])
+   }
+
    #[test]
    fn test_0xa9_lda_immediate_load_data() {
-       let mut cpu = CPU::new();
-       cpu.load_and_run(vec![0xa9, 0x05, 0x00]);
+       let rom = test_rom_with_program(vec![0xa9, 0x05, 0x00]);
+       let mut cpu = CPU::new(rom);
+       cpu.reset();
+       cpu.run();
        assert_eq!(cpu.register_a, 0x05);
        assert!(cpu.status & 0b0000_0010 == 0b00);
        assert!(cpu.status & 0b1000_0000 == 0);
@@ -677,38 +702,42 @@ mod test {
 
     #[test]
     fn test_0xa9_lda_zero_flag() {
-        let mut cpu = CPU::new();
-        cpu.load_and_run(vec![0xa9, 0x00, 0x00]);
+        let rom = test_rom_with_program(vec![0xa9, 0x00, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
+        cpu.run();
         assert!(cpu.status & 0b0000_0010 == 0b10);
     }
 
     #[test]
     fn test_0xaa_tax_move_a_to_x() {
-        let mut cpu = CPU::new();
-        cpu.load(vec![0xAA, 0x00]);
+        let rom = test_rom_with_program(vec![0xAA, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 10;
         cpu.run();
-  
+
         assert_eq!(cpu.register_x, 10)
     }
 
     #[test]
     fn test_5_ops_working_together() {
-        let mut cpu = CPU::new();
-        cpu.load_and_run(vec![0xa9, 0xc0, 0xaa, 0xe8, 0x00]);
-  
+        let rom = test_rom_with_program(vec![0xa9, 0xc0, 0xaa, 0xe8, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
+        cpu.run();
+
         assert_eq!(cpu.register_x, 0xc1)
     }
  
      #[test]
      fn test_inx_overflow() {
-         let mut cpu = CPU::new();
-         cpu.load(vec![0xe8, 0xe8, 0x00]);
+         let rom = test_rom_with_program(vec![0xe8, 0xe8, 0x00]);
+         let mut cpu = CPU::new(rom);
          cpu.reset();
          cpu.register_x = 0xff;
          cpu.run();
- 
+
          assert_eq!(cpu.register_x, 1)
     }
 
@@ -719,9 +748,8 @@ mod test {
 
     #[test]
     fn test_adc_immediate_simple() {
-        let mut cpu = CPU::new();
-        // program: ADC #$03 ; BRK
-        cpu.load(vec![0x69, 0x03, 0x00]);
+        let rom = test_rom_with_program(vec![0x69, 0x03, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0x05;
         cpu.status &= !CARRY;      // clear carry-in
@@ -736,12 +764,11 @@ mod test {
 
     #[test]
     fn test_adc_immediate_with_carry_in_and_out() {
-        let mut cpu = CPU::new();
-        // A = 0xFF, C = 1 → 0xFF + 0x01 + 1 = 0x101 → A=0x01, C=1
-        cpu.load(vec![0x69, 0x01, 0x00]);
+        let rom = test_rom_with_program(vec![0x69, 0x01, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0xFF;
-        cpu.status |= CARRY;  
+        cpu.status |= CARRY;
         cpu.run();
 
         assert_eq!(cpu.register_a, 0x01);
@@ -751,9 +778,8 @@ mod test {
 
     #[test]
     fn test_adc_immediate_overflow_and_negative() {
-        let mut cpu = CPU::new();
-        // 0x7F + 0x01 = 0x80 → no carry, overflow, negative
-        cpu.load(vec![0x69, 0x01, 0x00]);
+        let rom = test_rom_with_program(vec![0x69, 0x01, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0x7F;
         cpu.status &= !CARRY;
@@ -767,9 +793,8 @@ mod test {
 
     #[test]
     fn test_adc_immediate_zero_flag() {
-        let mut cpu = CPU::new();
-        // 0x00 + 0x00 + C(0) = 0 → Z set
-        cpu.load(vec![0x69, 0x00, 0x00]);
+        let rom = test_rom_with_program(vec![0x69, 0x00, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0x00;
         cpu.status &= !CARRY;
@@ -781,11 +806,11 @@ mod test {
 
     #[test]
     fn test_adc_zero_page() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x65, 0x80, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // place 0x10 in ZP $80
         cpu.mem_write(0x0080, 0x10);
-        cpu.load(vec![0x65, 0x80, 0x00]);
-        cpu.reset();
         cpu.register_a = 0x05;
         cpu.status &= !CARRY;
         cpu.run();
@@ -796,11 +821,11 @@ mod test {
 
     #[test]
     fn test_adc_zero_page_x() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x75, 0x80, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // ZP[$80 + X] = 0x20 at 0x84
         cpu.mem_write(0x0084, 0x20);
-        cpu.load(vec![0x75, 0x80, 0x00]);
-        cpu.reset();
         cpu.register_x = 0x04;
         cpu.register_a = 0x10;
         cpu.status &= !CARRY;
@@ -811,11 +836,11 @@ mod test {
 
     #[test]
     fn test_adc_absolute() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x6D, 0x34, 0x12, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // store 0x02 at $1234
         cpu.mem_write(0x1234, 0x02);
-        cpu.load(vec![0x6D, 0x34, 0x12, 0x00]);
-        cpu.reset();
         cpu.register_a = 0x01;
         cpu.status &= !CARRY;
         cpu.run();
@@ -825,11 +850,11 @@ mod test {
 
     #[test]
     fn test_adc_absolute_x() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x7D, 0x00, 0x12, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // place 0x05 at $1201 (base $1200 + X=1)
         cpu.mem_write(0x1201, 0x05);
-        cpu.load(vec![0x7D, 0x00, 0x12, 0x00]);
-        cpu.reset();
         cpu.register_x = 0x01;
         cpu.register_a = 0x03;
         cpu.status &= !CARRY;
@@ -840,13 +865,13 @@ mod test {
 
     #[test]
     fn test_adc_indirect_y() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x71, 0x30, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // Pointer at ZP[0x30]=0x00, ZP[0x31]=0x02 → base=0x0200
         cpu.mem_write(0x0030, 0x00);
         cpu.mem_write(0x0031, 0x02);
         cpu.mem_write(0x0205, 0x07);  // base + Y=5
-        cpu.load(vec![0x71, 0x30, 0x00]);
-        cpu.reset();
         cpu.register_y = 0x05;
         cpu.register_a = 0x01;
         cpu.status &= !CARRY;
@@ -857,9 +882,8 @@ mod test {
 
     #[test]
     fn test_and_immediate_basic() {
-        let mut cpu = CPU::new();
-        // A = 0b1100_1100, M = 0b1010_0101 → A & M = 0b1000_0100
-        cpu.load(vec![0x29, 0b1010_0101, 0x00]); // AND #$A5 ; BRK
+        let rom = test_rom_with_program(vec![0x29, 0b1010_0101, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0b1100_1100;
         cpu.run();
@@ -871,9 +895,8 @@ mod test {
 
     #[test]
     fn test_and_immediate_sets_zero_flag() {
-        let mut cpu = CPU::new();
-        // A = 0b0000_1111, M = 0b1111_0000 → A & M = 0
-        cpu.load(vec![0x29, 0b1111_0000, 0x00]); // AND #$F0 ; BRK
+        let rom = test_rom_with_program(vec![0x29, 0b1111_0000, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0b0000_1111;
         cpu.run();
@@ -883,11 +906,11 @@ mod test {
 
     #[test]
     fn test_and_zero_page_x_addressing() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x35, 0x20, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // place 0b0101_0101 at ZP[0x20 + X]
         cpu.mem_write(0x0024, 0b0101_0101);
-        cpu.load(vec![0x35, 0x20, 0x00]); // AND $20,X ; BRK
-        cpu.reset();
         cpu.register_x = 4;
         cpu.register_a = 0b1111_0000;
         cpu.run();
@@ -900,9 +923,8 @@ mod test {
 
     #[test]
     fn test_asl_accumulator_shifts_and_sets_negative() {
-        let mut cpu = CPU::new();
-        // A = 0b0101_0011 → after <<1 = 0b1010_0110
-        cpu.load(vec![0x0A, 0x00]); // ASL A ; BRK
+        let rom = test_rom_with_program(vec![0x0A, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0b0101_0011;
         cpu.run();
@@ -916,9 +938,8 @@ mod test {
     fn test_asl_accumulator_propagates_bit7_to_carry_and_zero() {
         const CARRY: u8 = 0b0000_0001;
 
-        let mut cpu = CPU::new();
-        // A = 0b1000_0001 → <<1 = 0b0000_0010, carry=1
-        cpu.load(vec![0x0A, 0x00]);
+        let rom = test_rom_with_program(vec![0x0A, 0x00]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         cpu.register_a = 0b1000_0001;
         cpu.run();
@@ -929,11 +950,11 @@ mod test {
 
     #[test]
     fn test_asl_zero_page_memory_shift() {
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x06, 0x40, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // store 0b0011_0101 at ZP 0x40
         cpu.mem_write(0x0040, 0b0011_0101);
-        cpu.load(vec![0x06, 0x40, 0x00]); // ASL $40 ; BRK
-        cpu.reset();
         cpu.run();
         // memory at 0x40 should now be 0b0110_1010
         assert_eq!(cpu.mem_read(0x0040), 0b0110_1010);
@@ -945,11 +966,11 @@ mod test {
     fn test_asl_zero_page_x_memory_shift_and_carry() {
         const CARRY: u8 = 0b0000_0001;
 
-        let mut cpu = CPU::new();
+        let rom = test_rom_with_program(vec![0x16, 0x30, 0x00]);
+        let mut cpu = CPU::new(rom);
+        cpu.reset();
         // X=2, target address = 0x30 + 2 = 0x32
         cpu.mem_write(0x0032, 0b1001_0000);
-        cpu.load(vec![0x16, 0x30, 0x00]); // ASL $30,X ; BRK
-        cpu.reset();
         cpu.register_x = 2;
         cpu.run();
         // 0b1001_0000 << 1 = 0b0010_0000, carry=1
@@ -960,58 +981,53 @@ mod test {
     /// BCC should *not* branch when Carry = 1.
     #[test]
     fn test_bcc_not_taken() {
-        let mut cpu = CPU::new();
-        // [ BCC +2 ] [BRK]
-        cpu.load(vec![
+        let rom = test_rom_with_program(vec![
             0x90, // BCC
             0x02, // offset = +2
             0x00, // BRK
         ]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         // set Carry → branch *not* taken
         cpu.status |= CARRY;
         cpu.run();
         // PC should have advanced past BCC (2 bytes) then BRK (1 byte)
-        assert_eq!(cpu.program_counter, PROGRAM_START + 3);
+        assert_eq!(cpu.program_counter, 0x8003);
     }
 
     /// BCC should branch forward when Carry = 0.
     #[test]
     fn test_bcc_branch_forward() {
-        let mut cpu = CPU::new();
-        // [ BCC +2 ] [BRK] [..] [..] … memory is 0 beyond loaded bytes, so any 0 acts as BRK.
-        cpu.load(vec![
+        let rom = test_rom_with_program(vec![
             0x90, // BCC
             0x02, // offset = +2
             0x00, // this BRK would be skipped
             0x00, // padding
         ]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         // clear Carry → branch taken
         cpu.status &= !CARRY;
         cpu.run();
         // BCC+2 skips over the BRK at +2, lands on 0x00 at +4 which is also BRK
-        assert_eq!(cpu.program_counter, PROGRAM_START + 5);
+        assert_eq!(cpu.program_counter, 0x8005);
     }
 
     /// BCC should branch backward when Carry = 0 and offset is negative.
     #[test]
     fn test_bcc_branch_backward() {
-        let mut cpu = CPU::new();
-        // [ BCC -1 ] [BRK] [BRK]
-        // offset 0xFF → -1; branch lands on the operand byte, run loop advances
-        // past it to the BRK at offset +2
-        cpu.load(vec![
+        let rom = test_rom_with_program(vec![
             0x90, // BCC
             0xFF, // offset = -1
             0x00, // BRK
             0x00, // filler
         ]);
+        let mut cpu = CPU::new(rom);
         cpu.reset();
         // clear Carry → branch taken
         cpu.status &= !CARRY;
         cpu.run();
         // Lands on BRK at offset +2, exits with PC at +3
-        assert_eq!(cpu.program_counter, PROGRAM_START + 3);
+        assert_eq!(cpu.program_counter, 0x8003);
     }
 }

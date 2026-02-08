@@ -5,3 +5,10 @@ edition = "2024"
 
 [dependencies]
 once_cell = "1.18"
+rand      = "0.7.3"
+
+[target.'cfg(target_os="macos")'.dependencies]
+#   • bump to latest crate (0.37) just to pick up small bug‑fixes
+#   • turn off default features so we do NOT pull in `use_mac_framework`
+#   • keep only `bundled`; add `static-link` if you prefer a single binary
+sdl2 = { version = "0.37", default-features = false, features = ["bundled"] }
