@@ -1,8 +1,6 @@
 use crate::addressing::AddressingMode;
 use crate::instruction::INSTRUCTION_SET;
-
-
-
+use crate::bus::Bus;
 
 pub struct CPU {
     pub register_a: u8,
@@ -11,11 +9,38 @@ pub struct CPU {
     pub status: u8,
     pub program_counter: u16,
     pub stack_pointer: u8,
-    memory: [u8; 0x10000]
+    pub bus: Bus,
+}
+
+
+pub trait Mem {
+
+    fn mem_read(&self, addr: u16) -> u8;
+    fn mem_write(&mut self, addr: u16, data: u8);
+
+    fn mem_read_u16(&mut self, pos: u16) -> u16 {
+        (self.mem_read(pos + 1) as u16) << 8 | (self.mem_read(pos) as u16)
+    }
+    fn mem_write_u16(&mut self, pos: u16, data: u16) {
+        self.mem_write(pos, (data as u8) & 0xFF);
+        self.mem_write(pos + 1, (data >> 8) as u8);
+    }
+
+}
+
+impl Mem for CPU {
+    fn mem_read(&self, addr: u16) -> u8 {
+        self.bus.mem_read(addr)
+    }
+
+    fn mem_write(&mut self, addr: u16, data: u8) {
+        self.bus.mem_write(addr, data);
+    }
 }
 
 const STACK: u16 = 0x0100;
 const STACK_RESET: u8 = 0xfd;
+pub const PROGRAM_START: u16 = 0x0000;
 
 impl CPU {
     pub fn new() -> Self {
@@ -26,7 +51,7 @@ impl CPU {
             status: 0,
             program_counter: 0,
             stack_pointer: STACK_RESET,
-            memory: [0; 0x10000]
+            bus: Bus::new(),
         }
     }
 
@@ -39,27 +64,11 @@ impl CPU {
         self.program_counter = self.mem_read_u16(0xFFFC);
     }
 
-
-    pub fn mem_read(&self, addr: u16) -> u8 {
-        self.memory[addr as usize]
-    }
-
-    pub fn mem_read_u16(&mut self, pos: u16) -> u16 {
-        (self.mem_read(pos + 1) as u16) << 8 | (self.mem_read(pos) as u16)
-    }
-
-    pub fn mem_write(&mut self, addr: u16, data: u8) {
-        self.memory[addr as usize] = data;
-    }
-
-    pub fn mem_write_u16(&mut self, pos: u16, data: u16) {
-        self.mem_write(pos, (data as u8) & 0xFF);
-        self.mem_write(pos + 1, (data >> 8) as u8);
-    }
-
     pub fn load(&mut self, program: Vec<u8>) {
-        self.memory[0x8000 .. (0x8000 + program.len())].copy_from_slice(&program[..]);
-        self.mem_write_u16(0xFFFC, 0x8000);
+        for i in 0..(program.len() as u16) {
+            self.mem_write(PROGRAM_START + i, program[i as usize]);
+        }
+        self.mem_write_u16(0xFFFC, PROGRAM_START);
     }
 
     pub fn load_and_run(&mut self, program: Vec<u8>) {
@@ -109,7 +118,7 @@ impl CPU {
             self.status &= 0b1111_1110;
         }
 
-        if ((a ^ m) & 0x80) == 0 && ((a ^ result) & 0x80) != 0 {
+        if ((a ^ result) & (m ^ result) & 0x80) != 0 {
             self.status |= 0b0100_0000;
         } else {
             self.status &= 0b1011_1111;
@@ -249,7 +258,7 @@ impl CPU {
     }
 
     pub fn cli(&mut self) {
-        self.status &= 0b1111_1110;
+        self.status &= 0b1111_1011;
     }
 
     pub fn clv(&mut self) {
@@ -461,7 +470,7 @@ impl CPU {
     }
 
     pub fn php(&mut self) {
-        let status = self.status | 0b0001_0000;
+        let status = self.status | 0b0011_0000;
         self.push_stack(status);
     }
 
@@ -475,70 +484,45 @@ impl CPU {
     }
 
     pub fn rol(&mut self, mode: &AddressingMode) {
-        let (mut old, write_addr) = match mode {
-            AddressingMode::NoneAddressing => {
-                (self.register_a, None)
-            }
+        let (old, target) = match mode {
+            AddressingMode::NoneAddressing => (self.register_a, None),
             _ => {
                 let addr = mode.resolve(self);
                 (self.mem_read(addr), Some(addr))
             }
         };
-
-        if old & 0b1000_0000 != 0 {
-            self.status |= 0b0000_0001;
-        } else {
-            self.status &= 0b1111_1110;
-        }
-
-        let old_carry = self.status & 0b0000_0001 != 0;
-
-        old = old << 1;
-        if old_carry {
-            old |= 0b0000_0001;
-        }
-
-        if let Some(addr) = write_addr {
-            self.mem_write(addr, old);
-        } else {
-            self.register_a = old;
-        }
-
-        self.update_zero_and_negative_flags(old);
+    
+        let carry_in  = self.status & 0b0000_0001;        // save old C
+        let carry_out = (old >> 7) & 1;                   // new C = old bit7
+        let result    = (old << 1) | carry_in;            // rotate
+    
+        self.status = (self.status & !0b0000_0001) | carry_out;
+    
+        if let Some(addr) = target { self.mem_write(addr, result); }
+        else { self.register_a = result; }
+    
+        self.update_zero_and_negative_flags(result);
     }
 
     pub fn ror(&mut self, mode: &AddressingMode) {
-        let (mut old, write_addr) = match mode {
-            AddressingMode::NoneAddressing => {
-                (self.register_a, None)
-            }
+        let (old, target) = match mode {
+            AddressingMode::NoneAddressing => (self.register_a, None),
             _ => {
                 let addr = mode.resolve(self);
                 (self.mem_read(addr), Some(addr))
             }
         };
-
-        if old & 0b0000_0001 != 0 {
-            self.status |= 0b1000_0000;
-        } else {
-            self.status &= 0b0111_1111;
-        }
-
-        let old_carry = self.status & 0b0000_0001 != 0;
-
-        if old_carry {
-            old |= 0b1000_0000;
-        }
-
-        old = old >> 1;
-
-        if let Some(addr) = write_addr {
-            self.mem_write(addr, old);
-        } else {
-            self.register_a = old;
-        }
-
-        self.update_zero_and_negative_flags(old);
+    
+        let carry_in  = (self.status & 0b0000_0001) << 7; // old C into bit7
+        let carry_out = old & 1;                          // new C = old bit0
+        let result    = (old >> 1) | carry_in;            // rotate
+    
+        self.status = (self.status & !0b0000_0001) | carry_out;
+    
+        if let Some(addr) = target { self.mem_write(addr, result); }
+        else { self.register_a = result; }
+    
+        self.update_zero_and_negative_flags(result);
     }
 
     pub fn rti(&mut self) {
@@ -554,25 +538,24 @@ impl CPU {
 
     pub fn sbc(&mut self, mode: &AddressingMode) {
         let address = mode.resolve(self);
-        let value = self.mem_read(address);
-        let c_in = if self.status & 0b0000_0001 != 0 { 1 } else { 0 };
+        let m      = self.mem_read(address);
+        let a      = self.register_a;
+        let c_in   = if self.status & 1 != 0 { 1 } else { 0 };
+        let diff   = (a as u16).wrapping_sub(m as u16).wrapping_sub(1 - c_in);
+        let result = diff as u8;
     
-        let result = (self.register_a as u16).wrapping_sub(value as u16).wrapping_sub(c_in as u16);
+        // Carry is set on *no* borrow (i.e. diff ≥ 0)
+        if diff < 0x100 { self.status |= 1 } else { self.status &= !1 }
     
-        if result > 0xFF {
-            self.status |= 0b0000_0001; 
+        // Overflow: sign(a) ≠ sign(m) and sign(a) ≠ sign(result)
+        if ((a ^ m) & 0x80 != 0) && ((a ^ result) & 0x80 != 0) {
+            self.status |= 0x40
         } else {
-            self.status &= 0b1111_1110;
-        }
-
-        if ((self.register_a ^ value) & 0x80) != 0 && ((self.register_a ^ result as u8) & 0x80) != 0 {
-            self.status |= 0b0100_0000;
-        } else {
-            self.status &= 0b1011_1111;
+            self.status &= !0x40
         }
     
-        self.register_a = result as u8;
-        self.update_zero_and_negative_flags(self.register_a);
+        self.register_a = result;
+        self.update_zero_and_negative_flags(result);
     }
 
     pub fn sec(&mut self) {
@@ -646,8 +629,14 @@ impl CPU {
     }
 
     pub fn run(&mut self) {
+        self.run_with_callback(|_| {});
+    }
+
+    pub fn run_with_callback<F>(&mut self, mut callback: F) where F : FnMut(&mut CPU) {
 
         loop {
+            callback(self);
+
             let opcode = self.mem_read(self.program_counter);
             self.program_counter += 1;
     
@@ -852,10 +841,10 @@ mod test {
     #[test]
     fn test_adc_indirect_y() {
         let mut cpu = CPU::new();
-        // Pointer at ZP[0x30]=0x00, ZP[0x31]=0x80 → base=0x8000
+        // Pointer at ZP[0x30]=0x00, ZP[0x31]=0x02 → base=0x0200
         cpu.mem_write(0x0030, 0x00);
-        cpu.mem_write(0x0031, 0x80);
-        cpu.mem_write(0x8005, 0x07);  // base + Y=5
+        cpu.mem_write(0x0031, 0x02);
+        cpu.mem_write(0x0205, 0x07);  // base + Y=5
         cpu.load(vec![0x71, 0x30, 0x00]);
         cpu.reset();
         cpu.register_y = 0x05;
@@ -972,7 +961,7 @@ mod test {
     #[test]
     fn test_bcc_not_taken() {
         let mut cpu = CPU::new();
-        // [ BCC +2 ] [BRK] 
+        // [ BCC +2 ] [BRK]
         cpu.load(vec![
             0x90, // BCC
             0x02, // offset = +2
@@ -982,8 +971,8 @@ mod test {
         // set Carry → branch *not* taken
         cpu.status |= CARRY;
         cpu.run();
-        // PC should have advanced past BCC (2 bytes) then BRK (exit on 0)
-        assert_eq!(cpu.program_counter, 0x8003);
+        // PC should have advanced past BCC (2 bytes) then BRK (1 byte)
+        assert_eq!(cpu.program_counter, PROGRAM_START + 3);
     }
 
     /// BCC should branch forward when Carry = 0.
@@ -995,14 +984,14 @@ mod test {
             0x90, // BCC
             0x02, // offset = +2
             0x00, // this BRK would be skipped
-            0x00, // this will be the first 0 the CPU actually sees
+            0x00, // padding
         ]);
         cpu.reset();
         // clear Carry → branch taken
         cpu.status &= !CARRY;
         cpu.run();
-        // Starting at 0x8000, BCC+2 should land us on the final 0 at 0x8005
-        assert_eq!(cpu.program_counter, 0x8005);
+        // BCC+2 skips over the BRK at +2, lands on 0x00 at +4 which is also BRK
+        assert_eq!(cpu.program_counter, PROGRAM_START + 5);
     }
 
     /// BCC should branch backward when Carry = 0 and offset is negative.
@@ -1010,18 +999,19 @@ mod test {
     fn test_bcc_branch_backward() {
         let mut cpu = CPU::new();
         // [ BCC -1 ] [BRK] [BRK]
-        // offset 0xFF → -1; we'll loop back so that the second BRK is at 0x8002
+        // offset 0xFF → -1; branch lands on the operand byte, run loop advances
+        // past it to the BRK at offset +2
         cpu.load(vec![
             0x90, // BCC
             0xFF, // offset = -1
-            0x00, // this BRK is at 0x8002
+            0x00, // BRK
             0x00, // filler
         ]);
         cpu.reset();
         // clear Carry → branch taken
         cpu.status &= !CARRY;
         cpu.run();
-        // Branch backwards over the BRK at 0x8002, land on that BRK and exit.
-        assert_eq!(cpu.program_counter, 0x8003);
+        // Lands on BRK at offset +2, exits with PC at +3
+        assert_eq!(cpu.program_counter, PROGRAM_START + 3);
     }
 }
